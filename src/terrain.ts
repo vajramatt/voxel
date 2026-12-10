@@ -2,8 +2,22 @@
 
 import * as THREE from 'three';
 import { createNoise2D } from 'simplex-noise';
-import { SEA, SNOW_LINE, ROCK_LINE, WORLD_H } from './constants.ts';
+import {
+  SEA,
+  SNOW_LINE,
+  ROCK_LINE,
+  WORLD_H,
+  VOXEL,
+} from './constants.ts';
 import { mulberry32 } from './noise.ts';
+
+/** A rocket crater carved into the heightfield, in world units. */
+export interface Crater {
+  x: number;
+  z: number;
+  radius: number; // bowl radius
+  depth: number; // dug at the center
+}
 
 export type Biome = 'water' | 'jungle' | 'plains' | 'highlands' | 'peaks';
 
@@ -11,6 +25,9 @@ export interface Spawn {
   position: THREE.Vector3;
   lookAt: THREE.Vector3;
 }
+
+const MIN_BLOCKS = Math.round(1 / VOXEL);
+const MAX_BLOCKS = Math.round((WORLD_H - 20) / VOXEL);
 
 function smoothstep(a: number, b: number, v: number): number {
   const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
@@ -24,12 +41,16 @@ function smoothstep(a: number, b: number, v: number): number {
  */
 export class Terrain {
   readonly seed: number;
+  /** Rocket craters carved so far, in world units. */
+  readonly craters: Crater[] = [];
 
   private nBase: (x: number, y: number) => number;
   private nMask: (x: number, y: number) => number;
   private nRidge: (x: number, y: number) => number;
   private nDetail: (x: number, y: number) => number;
   private nMoist: (x: number, y: number) => number;
+  /** Block columns whose rooted tree was destroyed, keyed "bx,bz". */
+  private felledRoots = new Set<string>();
 
   constructor(seed: number) {
     this.seed = seed;
@@ -75,8 +96,8 @@ export class Terrain {
     return this.fbm(this.nMoist, x * 0.004, z * 0.004, 3);
   }
 
-  /** Integer terrain height (number of blocks) at a world position. */
-  heightAt(x: number, z: number): number {
+  /** Continuous terrain elevation in world units, before it is cut into blocks. */
+  private elevation(x: number, z: number): number {
     const e = this.fbm(this.nBase, x * 0.0035, z * 0.0035, 4);
     const m = this.fbm(this.nMask, x * 0.0021, z * 0.0021, 3);
     const r = this.ridged(this.nRidge, x * 0.006, z * 0.006, 4);
@@ -86,7 +107,56 @@ export class Terrain {
     const mask = smoothstep(-0.04, 0.38, m);
     h += mask * (r * 84 - 6);
     h += d * 2.2;
-    return Math.max(1, Math.min(WORLD_H - 20, Math.round(h)));
+    return h;
+  }
+
+  /** Carve a rocket crater into the heightfield. The world rebuilds around it. */
+  addCrater(x: number, z: number, radius: number, depth: number): void {
+    this.craters.push({ x, z, radius, depth });
+  }
+
+  /** True if the tree rooted at these block coords has been shot down. */
+  isFelled(bx: number, bz: number): boolean {
+    return this.felledRoots.has(`${bx},${bz}`);
+  }
+
+  /** Mark a rooted tree as destroyed. Returns true if it was standing. */
+  fellTree(bx: number, bz: number): boolean {
+    const key = `${bx},${bz}`;
+    if (this.felledRoots.has(key)) return false;
+    this.felledRoots.add(key);
+    return true;
+  }
+
+  /** How many trees have been felled so far. */
+  get felledCount(): number {
+    return this.felledRoots.size;
+  }
+
+  /** Apply every crater to a continuous elevation: a smooth bowl, deepest
+   *  at the center, feathering out to nothing at the rim. */
+  private craterCut(x: number, z: number, h: number): number {
+    let out = h;
+    for (const c of this.craters) {
+      const d = Math.hypot(x - c.x, z - c.z);
+      if (d >= c.radius) continue;
+      const k = 1 - d / c.radius;
+      out -= c.depth * k * k;
+    }
+    return out;
+  }
+
+  /** Column height in blocks for the block column at integer block coords. */
+  blockHeightAt(bx: number, bz: number): number {
+    const wx = bx * VOXEL;
+    const wz = bz * VOXEL;
+    const h = this.craterCut(wx, wz, this.elevation(wx, wz));
+    return Math.max(MIN_BLOCKS, Math.min(MAX_BLOCKS, Math.round(h / VOXEL)));
+  }
+
+  /** Terrain height in world units at a world position (top of the block column there). */
+  heightAt(x: number, z: number): number {
+    return this.blockHeightAt(Math.floor(x / VOXEL), Math.floor(z / VOXEL)) * VOXEL;
   }
 
   biomeAt(height: number, moisture: number): Biome {
